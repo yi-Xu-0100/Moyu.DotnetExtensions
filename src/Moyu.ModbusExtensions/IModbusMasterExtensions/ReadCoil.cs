@@ -1,0 +1,40 @@
+// Copyright © 2025-present yi-Xu-0100.
+// This file is licensed under the MIT License. See LICENSE for details.
+
+using NModbus;
+
+namespace Moyu.ModbusExtensions;
+
+public static partial class ModbusMasterExtensions
+{
+    #region 返回 bool ReadCoil
+
+    /// <summary>
+    /// 读取 Boolean 类型线圈
+    /// </summary>
+    /// <param name="modbusMaster">实现接口 IModbusMaster</param>
+    /// <param name="startAddress">起始地址</param>
+    /// <returns>Boolean 值</returns>
+    public static async Task<bool> ReadCoilAsync(
+        this IModbusMaster modbusMaster,
+        byte slaveAddress,
+        ushort startAddress
+    )
+    {
+        bool[] registers = await modbusMaster.ReadCoilsAsync(slaveAddress, startAddress, 1);
+        return registers[0];
+    }
+
+    /// <summary>
+    /// 读取 Boolean 类型线圈 (从机地址 = 1)
+    /// </summary>
+    /// <param name="modbusMaster">实现接口 IModbusMaster</param>
+    /// <param name="startAddress">起始地址</param>
+    /// <returns>Boolean 值</returns>
+    public static async Task<bool> ReadCoilAsync(this IModbusMaster modbusMaster, ushort startAddress)
+    {
+        return await modbusMaster.ReadCoilAsync(1, startAddress);
+    }
+
+    #endregion
+}

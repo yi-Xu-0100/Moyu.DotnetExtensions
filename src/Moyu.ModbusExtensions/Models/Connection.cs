@@ -103,6 +103,6 @@ internal sealed class Connection : IAsyncDisposable
 
     public override string ToString()
     {
-        return $"{Client.Client.RemoteEndPoint}|{Client.Client.LocalEndPoint}";
+        return $"{Client.Client.LocalEndPoint}->{Client.Client.RemoteEndPoint?.ToString() ?? "UnknownRemoteEndPoint"}";
     }
 }
