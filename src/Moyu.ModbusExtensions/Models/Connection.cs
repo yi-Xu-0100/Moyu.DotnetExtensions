@@ -4,57 +4,71 @@
 using System.Net.Sockets;
 using Microsoft.Extensions.Logging;
 using Moyu.LogExtensions.LogHelpers;
+using Moyu.ModbusExtensions.Services;
 using NModbus;
 
 namespace Moyu.ModbusExtensions.Models;
 
-internal sealed class Connection : IAsyncDisposable
+internal sealed class Connection : IDisposable
 {
-    internal TcpClient Client { get; }
-    public IModbusMaster Master { get; }
-    public bool IsHealthy { get; set; } = true;
+    private readonly TcpClient _client;
+    internal IModbusMaster Master { get; }
+    internal long ReturnedAt { get; set; }
 
     private Connection(TcpClient client, IModbusMaster master)
     {
-        Client = client;
+        _client = client;
         Master = master;
     }
 
-    /// <summary>
-    /// 建立连接（异步，带超时）
-    /// </summary>
-    public static async Task<Connection> CreateAsync(
-        ModbusFactory factory,
-        string host,
-        int port,
-        TimeSpan timeout,
-        ILogger logger,
-        CancellationToken? token = null
-    )
+    // 空闲连接不应有待读数据。被动检查既能发现 FIN/残留报文，也不依赖设备支持 0 号线圈。
+    internal bool CanReuse()
     {
-        TcpClient client = new TcpClient(AddressFamily.InterNetwork) { NoDelay = true };
-        SetKeepAliveCrossPlatform(client.Client, true, logger);
-        using CancellationTokenSource cts = new CancellationTokenSource(timeout);
-
         try
         {
-            await client.ConnectAsync(host, port, token ?? cts.Token).ConfigureAwait(false);
+            return _client.Connected && !_client.Client.Poll(0, SelectMode.SelectRead);
         }
-        catch (OperationCanceledException)
+        catch (Exception ex) when (ex is SocketException or ObjectDisposedException)
+        {
+            return false;
+        }
+    }
+
+    internal static async Task<Connection> CreateAsync(
+        ModbusFactory factory,
+        string host,
+        ModbusServiceOptions options,
+        ILogger logger,
+        CancellationToken token
+    )
+    {
+        using var connect = CancellationTokenSource.CreateLinkedTokenSource(token);
+        connect.CancelAfter(options.ConnectTimeout);
+        var client = new TcpClient(AddressFamily.InterNetwork);
+        try
+        {
+            client.NoDelay = true;
+            SetKeepAliveCrossPlatform(client.Client, true, logger);
+            await client.ConnectAsync(host, options.Port, connect.Token).ConfigureAwait(false);
+            client.ReceiveTimeout = (int)options.ReadTimeout.TotalMilliseconds;
+            client.SendTimeout = (int)options.WriteTimeout.TotalMilliseconds;
+            var master = factory.CreateMaster(client);
+            master.Transport.ReadTimeout = client.ReceiveTimeout;
+            master.Transport.WriteTimeout = client.SendTimeout;
+            master.Transport.Retries = 0; // 仅由服务层决定是否允许重新发送。
+            master.Transport.SlaveBusyUsesRetryCount = true; // 否则设备忙 (06) 会绕过 Retries 无限重发。
+            return new Connection(client, master);
+        }
+        catch (OperationCanceledException ex) when (!token.IsCancellationRequested && connect.IsCancellationRequested)
         {
             client.Dispose();
-            string message = $"连接 {host}:{port} 超时({timeout.TotalSeconds} 秒)";
-            logger.Error(message);
-            throw new TimeoutException(message);
+            throw new TimeoutException($"连接 {host}:{options.Port} 超时 ({options.ConnectTimeout})", ex);
         }
         catch
         {
             client.Dispose();
             throw;
         }
-
-        IModbusMaster? master = factory.CreateMaster(client);
-        return new(client, master);
     }
 
     private static void SetKeepAliveCrossPlatform(
@@ -94,15 +108,12 @@ internal sealed class Connection : IAsyncDisposable
         }
     }
 
-    public async ValueTask DisposeAsync()
-    {
-        Master.Dispose();
-        Client.Dispose();
-        await Task.CompletedTask;
-    }
+    // NModbus 的同步网络读无法靠取消 Task 中断。不要在取消回调中等待 Master 的锁。
+    internal void Abort() => _client.Dispose();
 
-    public override string ToString()
+    public void Dispose()
     {
-        return $"{Client.Client.LocalEndPoint}->{Client.Client.RemoteEndPoint?.ToString() ?? "UnknownRemoteEndPoint"}";
+        Abort();
+        Master.Dispose();
     }
 }

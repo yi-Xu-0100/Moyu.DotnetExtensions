@@ -86,28 +86,43 @@ public static class DeviceReader
 
 `ModbusHelper.ReorderBytes(raw, endian)` 按两个 4 字节块处理 8 字节输入。传入 `ABCD` 时直接返回原数组；其他三种模式会访问下标 0 至 7，不要传入仅 4 字节的数据。
 
-## 连接池机制
+## 连接池与超时
 
-`ModbusService` 内部维护一个连接池，核心特性：
+原构造函数仍然可用。只有需要调整默认值时才使用 `ModbusServiceOptions`；例如：
 
-- **基于 `ConcurrentBag`** 实现，线程安全
-- **最大连接数限制**：默认 5，通过 `maxConnections` 参数配置
-- **空闲连接清理**：每 30 秒定时清理超过 1 分钟的空闲连接
-- **健康检查**：获取连接时通过 `ReadCoilsAsync(slaveAddress, 0, 1)` 验证有效性
-- **连接创建**：异步建立 TCP 连接，自动设置 TCP KeepAlive
-  - Windows 平台：精确控制 KeepAlive 时间
-  - Linux/macOS：仅开启 KeepAlive
+```csharp
+var service = new ModbusService(loggerFactory, host, new ModbusServiceOptions
+{
+    ReadTimeout = TimeSpan.FromSeconds(3),
+    RequestTimeout = TimeSpan.FromSeconds(12),
+    EnableWriteRetries = false,
+});
+```
 
-## 前台请求与重试
+| 参数 | 默认值 | 适用范围 |
+| --- | ---: | --- |
+| `ConnectTimeout` | 5 秒 | 每次 TCP 建连，同时响应调用方取消 |
+| `ReadTimeout` / `WriteTimeout` | 各 2 秒 | 底层单次接收 / 发送，等待写入应答也受读取超时约束 |
+| `AcquireTimeout` | 5 秒 | 每次等待连接池额度 |
+| `RequestTimeout` | 10 秒 | 单个请求总预算，包括前台排队、获取连接、建连、通信及重试间隔 |
+| `ShutdownTimeout` | 3 秒 | 等待服务或轮询组停止 |
 
-- `ExecuteRequestAsync` 先等待并发许可（默认 5 秒，超时抛出 `TimeoutException`），再从连接池取连接。等待许可与建连不在请求重试循环内。
-- `maxRetries` 默认为 3，表示最多尝试 3 次，包含首次。设为 1 或更小时直接执行一次。重试间隔默认 2 秒，可用 `reTryTimeSpan` 调整。
-- 启用重试后，耗尽次数的无返回值请求抛出 `MaxRetryException`，有返回值请求抛出 `InvalidOperationException`。不要假定异常始终包含原始 `InnerException`。
-- 写请求若超时，设备可能已经执行；非幂等操作应按设备协议决定是否允许重试。
+以上超时范围为 1 至 `Int32.MaxValue` 毫秒。原有 `waitTimeout` 仍只控制前台并发许可，默认 5 秒。慢设备应结合实测调整单次及总超时，否则可能提前失败。
+
+前台和轮询共享连接额度。复用前被动检查断开或残留数据，不再主动读取 0 号线圈。TCP KeepAlive 不代替响应超时。每 30 秒清理空闲超过 1 分钟的连接。失败或取消的连接直接丢弃，重试重新租借。
+
+## 重试和升级注意事项
+
+- **默认禁止写入重试。** 即使旧调用程序已编译传入 `maxRetries: 3`，写入也只尝试一次。NModbus 自带重试（包括设备忙 06）已关闭。超时、断开、取消不能证明设备没有执行；先核对设备状态，不要盲目补发。
+- 内置 `Read*Async` 在网络异常、超时或设备忙时可以重试。`maxRetries` 是包含首次的尝试上限，默认 3，设为 1 或更小只尝试一次。间隔 `reTryTimeSpan` 默认 2 秒。取消、总预算耗尽或非通信异常不重试。
+- 无法判断自定义委托是否写设备，两个 `ExecuteRequestAsync` 重载和轮询委托均按可能写入处理。只有确认整个服务实例的相关操作均可安全重复，才设置 `EnableWriteRetries = true`，再用每次调用的 `maxRetries` 或轮询组的 `retries` 限制次数。开关不会阻止业务主动再次调用或下一轮定时执行。
+- 单次尝试失败保留原异常（例如 `IOException`）；多次通信失败抛出 `MaxRetryException`，保留失败次数和内部异常。请求总预算耗尽或等待前台许可超时抛出 `TimeoutException`；调用方或服务取消抛出 `OperationCanceledException`。轮询业务应处理通信故障，避免未捕获异常让整个循环退出。
 
 ## 轮询和停止
 
-`CreatePollingGroup(groupId, interval)` 创建并启动轮询组；`AddPollingTask` 在组不存在时返回 `false`。`StopPollingLoopAsync()` 停止所有轮询组。主机在 `StopAsync` 中停止轮询并释放连接池。
+`CreatePollingGroup(groupId, interval)` 创建并启动轮询组；`AddPollingTask` 在组不存在时返回 `false`。可使用 `(master, ct) => ...` 重载，将令牌传给其他异步工作。不要保存或跨任务共享 `master`，不要自行更改其重试配置。每项轮询任务独立租借连接，并独立计算总预算。
+
+`StopPollingLoopAsync()` 只停止当前轮询组。`StopAsync` / `DisposeAsync` 共享关闭流程：拒绝新请求，取消排队和在途操作，中断连接，等待任务并清理资源。停止后请新建服务实例。宿主停止令牌取消仅中断本次等待，内部清理继续。库不能强制结束不响应取消的业务委托；此时会关闭套接字、隔离旧连接，待委托返回后释放其 Master。
 
 ## 依赖
 

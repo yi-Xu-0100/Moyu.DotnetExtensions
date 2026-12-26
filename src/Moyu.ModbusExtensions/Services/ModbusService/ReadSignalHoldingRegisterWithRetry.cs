@@ -22,7 +22,7 @@ public partial class ModbusService
         CancellationToken? token = null
     )
     {
-        return await ExecuteRequestAsync(
+        return await ExecuteReadAsync(
             master => master.ReadSignalHoldingRegisterAsync(_slaveAddress, startAddress),
             maxRetries,
             reTryTimeSpan,
@@ -50,7 +50,7 @@ public partial class ModbusService
         CancellationToken? token = null
     )
     {
-        return await ExecuteRequestAsync(
+        return await ExecuteReadAsync(
             master =>
                 master.ReadSignalHoldingRegistersAsync(_slaveAddress, startAddress, numberOfSignalHoldingRegisters),
             maxRetries,
@@ -77,7 +77,7 @@ public partial class ModbusService
         CancellationToken? token = null
     )
     {
-        return await ExecuteRequestAsync(
+        return await ExecuteReadAsync(
             master => master.ReadBitSignalsHoldingRegisterAsync(_slaveAddress, startAddress),
             maxRetries,
             reTryTimeSpan,
@@ -105,7 +105,7 @@ public partial class ModbusService
         CancellationToken? token = null
     )
     {
-        return await ExecuteRequestAsync(
+        return await ExecuteReadAsync(
             master =>
                 master.ReadBitSignalsHoldingRegistersAsync(
                     _slaveAddress,

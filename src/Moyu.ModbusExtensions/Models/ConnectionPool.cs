@@ -1,218 +1,140 @@
 // Copyright © 2025-present yi-Xu-0100.
 // This file is licensed under the MIT License. See LICENSE for details.
 
-using System.Collections.Concurrent;
-using System.Net.Sockets;
 using Microsoft.Extensions.Logging;
-using Moyu.LogExtensions.LogHelpers;
+using Moyu.ModbusExtensions.Services;
 using NModbus;
 
 namespace Moyu.ModbusExtensions.Models;
 
-internal sealed class ConnectionPool : IAsyncDisposable
+internal sealed class ConnectionPool : IDisposable
 {
-    private readonly ModbusFactory _factory;
+    private readonly ModbusFactory _factory = new();
     private readonly string _host;
-    private readonly int _port;
-    private readonly TimeSpan _timeout;
-    private readonly int _maxSize;
-    private readonly TimeSpan _idleLifetime;
-    private readonly ConcurrentBag<PooledConnection> _pool = [];
-    private readonly ILogger<ConnectionPool> _logger;
-    private readonly ILogger<Connection> _connectionLogger;
-    private readonly byte _slaveAddress;
+    private readonly ModbusServiceOptions _options;
+    private readonly ILogger _logger;
+    private readonly SemaphoreSlim _slots;
+    private readonly Stack<Connection> _idle = new();
+    private readonly Timer _cleanup;
+    private bool _closed;
 
-    private int _currentSize;
-    private readonly Timer _cleanupTimer;
-
-    public ConnectionPool(
-        ModbusFactory factory,
-        string host,
-        int port,
-        byte slaveAddress,
-        TimeSpan timeout,
-        ILoggerFactory loggerFactory,
-        int maxSize = 10,
-        TimeSpan? idleLifetime = null
-    )
+    internal ConnectionPool(string host, ModbusServiceOptions options, ILoggerFactory loggerFactory)
     {
-        _factory = factory;
         _host = host;
-        _port = port;
-        _slaveAddress = slaveAddress;
-        _timeout = timeout;
-        _logger = loggerFactory.CreateLogger<ConnectionPool>();
-        _connectionLogger = loggerFactory.CreateLogger<Connection>();
-        _maxSize = maxSize;
-        _idleLifetime = idleLifetime ?? TimeSpan.FromMinutes(1);
-
-        // 定时清理 (每 30 秒跑一次)
-        _cleanupTimer = new(
-            async void (_) =>
-            {
-                try
-                {
-                    await CleanupAsync().ConfigureAwait(false);
-                }
-                catch (Exception e)
-                {
-                    _logger.Error(e, "定时(30s)清理闲置连接有问题");
-                }
-            },
-            null,
-            TimeSpan.FromSeconds(30),
-            TimeSpan.FromSeconds(30)
-        );
+        _options = options;
+        _logger = loggerFactory.CreateLogger<Connection>();
+        _slots = new(options.MaxConnections, options.MaxConnections);
+        var period = TimeSpan.FromSeconds(30);
+        _cleanup = new Timer(_ => Cleanup(), null, period, period);
     }
 
-    /// <summary>
-    /// 获取连接
-    /// </summary>
-    public async Task<Connection> GetConnectionAsync(CancellationToken? token = null)
+    // 每个已获取的额度只属于一次尝试。所有失败路径都经 finally 释放，不单独维护连接计数。
+    internal async Task<T> RunAsync<T>(Func<IModbusMaster, Task<T>> request, CancellationToken token)
     {
-        var cancellationToken = token ?? CancellationToken.None;
-        // 优先取可用的
-        while (_pool.TryTake(out PooledConnection? pooled))
+        if (!await _slots.WaitAsync(_options.AcquireTimeout, token).ConfigureAwait(false))
+            throw new TimeoutException($"等待 Modbus 连接额度超过 {_options.AcquireTimeout}");
+
+        Connection? connection = null;
+        try
         {
-            if (pooled.Conn is { IsHealthy: true, Client.Connected: true })
+            connection =
+                TakeIdle()
+                ?? await Connection.CreateAsync(_factory, _host, _options, _logger, token).ConfigureAwait(false);
+            T result;
+            // 注册即为当前租约的中断句柄。先注销并等待回调结束，再决定能否归还。
+            using (token.UnsafeRegister(static state => ((Connection)state!).Abort(), connection))
             {
-                if (await TestConnectionAsync(pooled.Conn.Master, _slaveAddress))
+                token.ThrowIfCancellationRequested();
+                var master = connection.Master;
+                var work = Task.Run(() => request(master), token);
+                try
                 {
-                    pooled.Touch();
-                    return pooled.Conn;
+                    result = await work.WaitAsync(token).ConfigureAwait(false);
                 }
-
-                _logger.Warn($"连接 {pooled.Conn} 无效，已丢弃");
-                pooled.Conn.IsHealthy = false;
-                await pooled.Conn.DisposeAsync().ConfigureAwait(false);
-                Interlocked.Decrement(ref _currentSize);
+                catch (OperationCanceledException) when (token.IsCancellationRequested)
+                {
+                    // 自定义委托可能不遵守取消，不能把它持有的 Master 交给下一位调用者。
+                    connection.Abort();
+                    _ = DisposeAfterCompletionAsync(work, connection);
+                    connection = null;
+                    throw;
+                }
             }
-
-            await pooled.Conn.DisposeAsync().ConfigureAwait(false);
-            Interlocked.Decrement(ref _currentSize);
+            token.ThrowIfCancellationRequested();
+            lock (_idle)
+            {
+                if (!_closed)
+                {
+                    connection.ReturnedAt = Environment.TickCount64;
+                    _idle.Push(connection);
+                    connection = null;
+                }
+            }
+            return result;
         }
-
-        // 没有可用就新建
-        if (Interlocked.Increment(ref _currentSize) <= _maxSize)
+        finally
         {
             try
             {
-                Connection conn = await Connection
-                    .CreateAsync(_factory, _host, _port, _timeout, _connectionLogger, cancellationToken)
-                    .ConfigureAwait(false);
-                return conn;
+                connection?.Dispose();
             }
-            catch
+            finally
             {
-                Interlocked.Decrement(ref _currentSize);
-                throw;
+                _slots.Release();
             }
         }
+    }
 
-        // 已到上限，等待别人归还
-        while (true)
+    private static async Task DisposeAfterCompletionAsync(Task work, Connection connection)
+    {
+        await work.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        connection.Dispose();
+    }
+
+    private Connection? TakeIdle()
+    {
+        lock (_idle)
         {
-            await Task.Delay(50, cancellationToken).ConfigureAwait(false);
-
-            if (!_pool.TryTake(out PooledConnection? pooled) || !pooled.Conn.IsHealthy)
+            ObjectDisposedException.ThrowIf(_closed, this);
+            while (_idle.TryPop(out var connection))
             {
-                continue;
+                if (connection.CanReuse())
+                    return connection;
+                connection.Dispose();
             }
-
-            pooled.Touch();
-            return pooled.Conn;
+            return null;
         }
     }
 
-    /// <summary>
-    /// 归还连接
-    /// </summary>
-    public void Return(Connection conn)
+    private void Cleanup()
     {
-        if (conn.IsHealthy)
-            _pool.Add(new(conn));
-        else
+        lock (_idle)
         {
-            conn.DisposeAsync().AsTask().ConfigureAwait(false);
-            Interlocked.Decrement(ref _currentSize);
-        }
-    }
-
-    /// <summary>
-    /// 定期清理空闲连接
-    /// </summary>
-    private async Task CleanupAsync()
-    {
-        DateTime cutoff = DateTime.UtcNow - _idleLifetime;
-        List<PooledConnection> survivors = [];
-
-        while (_pool.TryTake(out PooledConnection? pooled))
-        {
-            if (pooled.LastUsed < cutoff)
+            var keep = new Stack<Connection>();
+            while (_idle.TryPop(out var connection))
             {
-                await pooled.Conn.DisposeAsync().ConfigureAwait(false);
-                Interlocked.Decrement(ref _currentSize);
+                if (Environment.TickCount64 - connection.ReturnedAt >= 60000)
+                    connection.Dispose();
+                else
+                    keep.Push(connection);
             }
-            else
-            {
-                survivors.Add(pooled);
-            }
-        }
-
-        // 放回未过期的
-        foreach (PooledConnection s in survivors)
-        {
-            _pool.Add(s);
+            while (keep.TryPop(out var connection))
+                _idle.Push(connection);
         }
     }
 
-    /// <summary>
-    /// 测试 Modbus 连接是否可用
-    /// </summary>
-    private async Task<bool> TestConnectionAsync(IModbusMaster master, byte slaveAddress)
+    // 服务先取消所有在途租约，再等待 RunAsync 退出，最后销毁信号量。
+    public void Dispose()
     {
-        try
+        lock (_idle)
         {
-            await master.ReadCoilsAsync(slaveAddress, 0, 1); // 测试读取第 0 号线圈
-            return true;
+            if (_closed)
+                return;
+            _closed = true;
+            _cleanup.Dispose();
+            while (_idle.TryPop(out var connection))
+                connection.Dispose();
+            _slots.Dispose();
         }
-        catch (Exception ex) when (ex is IOException && ex.InnerException is SocketException socketEx)
-        {
-            _logger.Warn($"读默认线圈值测试连接状态失败[{socketEx.ErrorCode}], {ex.Message}");
-            return false;
-        }
-        catch (Exception ex)
-        {
-            _logger.Warn(ex, $"读默认线圈值测试连接状态失败");
-            return false;
-        }
-    }
-
-    public async ValueTask DisposeAsync()
-    {
-        await _cleanupTimer.DisposeAsync();
-        while (_pool.TryTake(out PooledConnection? pooled))
-        {
-            await pooled.Conn.DisposeAsync().ConfigureAwait(false);
-        }
-    }
-}
-
-internal sealed class PooledConnection
-{
-    public Connection Conn { get; }
-    public DateTime LastUsed { get; private set; }
-
-    public PooledConnection(Connection conn)
-    {
-        Conn = conn;
-        Touch();
-    }
-
-    public void Touch() => LastUsed = DateTime.UtcNow;
-
-    public override string ToString()
-    {
-        return $"{Conn}[{LastUsed}]";
     }
 }

@@ -22,7 +22,7 @@ public partial class ModbusService
         CancellationToken? token = null
     )
     {
-        return await ExecuteRequestAsync(
+        return await ExecuteReadAsync(
             master => master.ReadHoldingRegisterAsync(_slaveAddress, startAddress),
             maxRetries,
             reTryTimeSpan,
@@ -30,6 +30,7 @@ public partial class ModbusService
             token
         );
     }
+
     /// <summary>
     /// 读取多个 ushort 类型保持寄存器
     /// </summary>
@@ -48,7 +49,7 @@ public partial class ModbusService
         CancellationToken? token = null
     )
     {
-        return await ExecuteRequestAsync(
+        return await ExecuteReadAsync(
             master => master.ReadHoldingRegistersAsync(_slaveAddress, startAddress, numberOfHoldingRegisters),
             maxRetries,
             reTryTimeSpan,

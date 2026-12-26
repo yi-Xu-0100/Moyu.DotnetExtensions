@@ -22,7 +22,7 @@ public partial class ModbusService
         CancellationToken? token = null
     )
     {
-        ushort[] result = await ExecuteRequestAsync(
+        ushort[] result = await ExecuteReadAsync(
             master => master.ReadInputRegistersAsync(_slaveAddress, startAddress, 1),
             maxRetries,
             reTryTimeSpan,
@@ -51,7 +51,7 @@ public partial class ModbusService
         CancellationToken? token = null
     )
     {
-        return await ExecuteRequestAsync(
+        return await ExecuteReadAsync(
             master => master.ReadInputRegistersAsync(_slaveAddress, startAddress, numberOfInputRegisters),
             maxRetries,
             reTryTimeSpan,

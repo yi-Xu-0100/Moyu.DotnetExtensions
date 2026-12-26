@@ -22,7 +22,7 @@ public partial class ModbusService
         CancellationToken? token = null
     )
     {
-        return await ExecuteRequestAsync(
+        return await ExecuteReadAsync(
             master => master.ReadDoubleHoldingRegisterAsync(_slaveAddress, startAddress, _endian),
             maxRetries,
             reTryTimeSpan,
@@ -50,7 +50,7 @@ public partial class ModbusService
         CancellationToken? token = null
     )
     {
-        return await ExecuteRequestAsync(
+        return await ExecuteReadAsync(
             master =>
                 master.ReadDoubleHoldingRegistersAsync(
                     _slaveAddress,

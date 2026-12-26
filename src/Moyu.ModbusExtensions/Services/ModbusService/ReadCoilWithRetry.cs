@@ -22,7 +22,7 @@ public partial class ModbusService
         CancellationToken? token = null
     )
     {
-        bool[] result = await ExecuteRequestAsync(
+        bool[] result = await ExecuteReadAsync(
             master => master.ReadCoilsAsync(_slaveAddress, startAddress, 1),
             maxRetries,
             reTryTimeSpan,
@@ -51,7 +51,7 @@ public partial class ModbusService
         CancellationToken? token = null
     )
     {
-        return await ExecuteRequestAsync(
+        return await ExecuteReadAsync(
             master => master.ReadCoilsAsync(_slaveAddress, startAddress, numberOfCoils),
             maxRetries,
             reTryTimeSpan,

@@ -5,45 +5,25 @@ using NModbus;
 
 namespace Moyu.ModbusExtensions.Models;
 
-internal sealed class PollingGroup(string id, TimeSpan interval, int retryCount, TimeSpan? retryInterval) : IDisposable
+internal sealed class PollingGroup(TimeSpan interval, int retryCount, TimeSpan? retryInterval)
 {
-    public CancellationTokenSource Cts { get; } = new();
-    public TimeSpan Interval { get; } = interval;
-    public int RetryCount { get; } = retryCount;
+    internal CancellationTokenSource Cts { get; } = new();
+    internal Task Loop { get; set; } = Task.CompletedTask;
+    internal TimeSpan Interval { get; } = interval;
+    internal int RetryCount { get; } = retryCount;
+    internal TimeSpan? RetryInterval { get; } = retryInterval;
 
-    public TimeSpan? RetryInterval { get; } = retryInterval;
+    private readonly Dictionary<Delegate, Func<IModbusMaster, CancellationToken, Task>> _tasks = new();
 
-    private readonly List<Func<IModbusMaster, Task>> _tasks = [];
-    private readonly object _lock = new();
-
-    public string Id { get; } = id;
-
-    public int TaskCount{
-        get
-        {
-            lock (_lock)
-            {
-                return _tasks.Count;
-            }
-        }
-    }
-
-    public void AddTask(Func<IModbusMaster, Task> task)
+    internal void Add(Delegate key, Func<IModbusMaster, CancellationToken, Task> task)
     {
-        lock (_lock)
-        {
-            if (!_tasks.Contains(task))
-                _tasks.Add(task);
-        }
+        lock (_tasks)
+            _tasks.TryAdd(key, task);
     }
 
-    public List<Func<IModbusMaster, Task>> GetTasksSnapshot()
+    internal Func<IModbusMaster, CancellationToken, Task>[] Snapshot()
     {
-        lock (_lock)
-        {
-            return [.. _tasks];
-        }
+        lock (_tasks)
+            return [.. _tasks.Values];
     }
-
-    public void Dispose() => Cts.Dispose();
 }
