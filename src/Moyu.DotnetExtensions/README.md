@@ -1,9 +1,7 @@
 # Moyu.DotnetExtensions
 
-> 莫语 .net 扩展集. 憋说话, 用就完了!
+这个聚合包引入 `Moyu.JsonExtensions`、`Moyu.LogExtension` 和 `Moyu.StructExtensions`。Modbus 通信需单独安装 `Moyu.ModbusExtensions`。
 
-Elegant JSON extension methods for .NET 8+.
+2.9.0 新增 `ILogger` 的六级位置日志（如 `InfoAt` 和 `ErrorAt`），无需修改原来的 `Info` 或 `Error` 调用。
 
-## License
-
-This project is licensed under the [MIT License](../LICENSE).
+[快速入门](https://github.com/yi-Xu-0100/Moyu.DotnetExtensions/blob/main/docs/getting-started.md) · [MIT](https://github.com/yi-Xu-0100/Moyu.DotnetExtensions/blob/main/LICENSE)
